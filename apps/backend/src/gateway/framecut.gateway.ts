@@ -1,0 +1,92 @@
+import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { WebSocketGateway, WebSocketServer } from '@nestjs/websockets';
+import { JwtService } from '@nestjs/jwt';
+import { Server, Socket } from 'socket.io';
+import { appConfig } from '../config/env.js';
+import { ShareLinksService } from '../share-links/share-links.service.js';
+import { RedisService } from '../redis/redis.service.js';
+
+interface JwtPayload {
+  sub: string;
+  email: string;
+  tokenId: string;
+}
+
+@Injectable()
+@WebSocketGateway({
+  cors: { origin: appConfig().frontendUrl, credentials: true },
+  namespace: '/framecut',
+})
+export class FrameCutGateway {
+  private readonly config = appConfig();
+  private subscriber: ReturnType<RedisService['createDuplicate']> | null = null;
+
+  constructor(
+    private readonly shareLinksService: ShareLinksService,
+    private readonly jwtService: JwtService,
+    private readonly redis: RedisService,
+  ) {}
+
+  @WebSocketServer()
+  server!: Server;
+
+  async onModuleInit(): Promise<void> {
+    this.subscriber = this.redis.createDuplicate();
+    await this.subscriber.connect();
+    this.subscriber.on('message', (_channel: string, message: string) => {
+      void this.handleEvent(message);
+    });
+    await this.subscriber.subscribe('framecut-events');
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await this.subscriber?.quit();
+  }
+
+  async handleConnection(client: Socket): Promise<void> {
+    const jwtToken = client.handshake.auth.token as string | undefined;
+    const shareToken = client.handshake.auth.shareToken as string | undefined;
+
+    if (jwtToken !== undefined) {
+      const payload = await this.jwtService.verifyAsync<JwtPayload>(jwtToken, {
+        secret: this.config.jwtAccessSecret,
+      });
+      await client.join(`user:${payload.sub}`);
+      return;
+    }
+
+    if (shareToken !== undefined) {
+      const link = await this.shareLinksService.getPublic(shareToken);
+      await client.join(`video:${link.video.id}`);
+      return;
+    }
+
+    client.disconnect();
+  }
+
+  emitVideoReady(videoId: string): void {
+    this.server.to(`video:${videoId}`).emit('video:ready', { videoId });
+  }
+
+  emitVideoFailed(videoId: string, reason: string): void {
+    this.server.to(`video:${videoId}`).emit('video:failed', { videoId, reason });
+  }
+
+  emitCommentNew(videoId: string, payload: { timecodeMs: number; content: string; authorName: string }): void {
+    this.server.to(`video:${videoId}`).emit('comment:new', { videoId, ...payload });
+  }
+
+  emitCommentResolved(commentId: string, videoId: string): void {
+    this.server.to(`video:${videoId}`).emit('comment:resolved', { commentId });
+  }
+
+  private async handleEvent(message: string): Promise<void> {
+    const event = JSON.parse(message) as
+      | { type: 'video:ready'; room: string; payload: { videoId: string } }
+      | { type: 'video:failed'; room: string; payload: { videoId: string; reason: string } }
+      | { type: 'comment:new'; room: string; payload: unknown }
+      | { type: 'comment:resolved'; room: string; payload: { commentId: string } };
+
+    this.server.to(event.room).emit(event.type, event.payload);
+  }
+}

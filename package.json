@@ -1,0 +1,12 @@
+{
+  "name": "framecut",
+  "private": true,
+  "packageManager": "pnpm@9.12.0",
+  "scripts": {
+    "dev": "pnpm -r --parallel dev",
+    "build": "pnpm -r build",
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r build",
+    "format": "echo 'formatting not configured yet'"
+  }
+}

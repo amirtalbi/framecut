@@ -1,0 +1,11 @@
+node_modules
+.env
+.env
+dist
+.nuxt
+.output
+coverage
+.DS_Store
+apps/backend/prisma/dev.db
+apps/backend/prisma/dev.db-journal
+todo.md

@@ -1,0 +1,103 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id         String    @id @default(uuid())
+  email      String    @unique
+  password   String
+  isVerified Boolean   @default(false)
+  projects   Project[]
+  refreshTokens RefreshToken[]
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+}
+
+model Project {
+  id        String   @id @default(uuid())
+  ownerId   String
+  owner     User     @relation(fields: [ownerId], references: [id])
+  name      String
+  videos    Video[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([ownerId, createdAt])
+}
+
+model Video {
+  id         String       @id @default(uuid())
+  projectId  String
+  project    Project      @relation(fields: [projectId], references: [id])
+  minioKey   String
+  previewKey String?
+  thumbKey   String?
+  version    Int          @default(1)
+  status     VideoStatus  @default(PENDING)
+  durationMs Int?
+  comments   Comment[]
+  shareLinks ShareLink[]
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+
+  @@index([projectId, createdAt])
+}
+
+enum VideoStatus {
+  PENDING
+  TRANSCODING
+  READY
+  FAILED
+}
+
+model Comment {
+  id         String   @id @default(uuid())
+  videoId    String
+  video      Video    @relation(fields: [videoId], references: [id])
+  timecodeMs Int
+  authorName String
+  content    String
+  resolved   Boolean  @default(false)
+  parentId   String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([videoId, timecodeMs])
+}
+
+model ShareLink {
+  id          String               @id @default(uuid())
+  videoId     String
+  video       Video                @relation(fields: [videoId], references: [id])
+  token       String               @unique
+  permissions ShareLinkPermission  @default(COMMENT)
+  expiresAt   DateTime?
+  revoked     Boolean              @default(false)
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+
+  @@index([token])
+}
+
+enum ShareLinkPermission {
+  VIEW
+  COMMENT
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  tokenId   String
+  tokenHash String
+  expiresAt DateTime
+  revoked   Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, tokenId])
+}
