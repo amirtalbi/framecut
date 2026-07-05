@@ -6,11 +6,14 @@ import helmet from 'helmet';
 import { raw } from 'express';
 import { AppModule } from './app.module.js';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter.js';
+import { JsonLogger } from './common/logging/json-logger.service.js';
+import { RequestLoggingInterceptor } from './common/logging/request-logging.interceptor.js';
 
 const MAX_CHUNK_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule, { cors: false });
+  const logger = new JsonLogger();
+  const app = await NestFactory.create(AppModule, { cors: false, logger });
   app.use(helmet());
   app.use(
     '/videos/:id/chunks/:index',
@@ -30,6 +33,7 @@ async function bootstrap(): Promise<void> {
     }),
   );
   app.useGlobalFilters(new AllExceptionsFilter());
+  app.useGlobalInterceptors(new RequestLoggingInterceptor());
 
   const port = Number(process.env['PORT'] ?? '4000');
 

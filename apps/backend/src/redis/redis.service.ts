@@ -59,6 +59,15 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     return this.redis.publish(channel, payload);
   }
 
+  /** Incrémente un compteur et pose un TTL uniquement au premier incrément (fenêtre glissante fixe). */
+  async incrWithExpiry(key: string, ttlSeconds: number): Promise<number> {
+    const count = await this.redis.incr(key);
+    if (count === 1) {
+      await this.redis.expire(key, ttlSeconds);
+    }
+    return count;
+  }
+
   createDuplicate(): RedisClient {
     return this.redis.duplicate();
   }
