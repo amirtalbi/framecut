@@ -1,5 +1,5 @@
 import { Injectable, OnModuleInit } from '@nestjs/common';
-import { Client, PostPolicy } from 'minio';
+import { Client, CopyDestinationOptions, CopySourceOptions, PostPolicy } from 'minio';
 import { appConfig } from '../config/env.js';
 
 export interface UploadForm {
@@ -8,6 +8,7 @@ export interface UploadForm {
 }
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024;
+export const MIN_CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // minimum S3/MinIO compose part size
 
 @Injectable()
 export class StorageService implements OnModuleInit {
@@ -90,5 +91,43 @@ export class StorageService implements OnModuleInit {
     await this.client.fPutObject(this.bucket, objectKey, filePath, {
       'Content-Type': contentType ?? 'application/octet-stream',
     });
+  }
+
+  partKey(objectKey: string, index: number): string {
+    return `${objectKey}.part.${String(index).padStart(6, '0')}`;
+  }
+
+  async uploadPart(objectKey: string, index: number, body: Buffer, contentType: string): Promise<void> {
+    await this.ensureBucket();
+    await this.client.putObject(this.bucket, this.partKey(objectKey, index), body, body.length, {
+      'Content-Type': contentType,
+    });
+  }
+
+  async partExists(objectKey: string, index: number): Promise<boolean> {
+    return this.objectExists(this.partKey(objectKey, index));
+  }
+
+  async composeParts(objectKey: string, totalChunks: number, contentType: string): Promise<void> {
+    await this.ensureBucket();
+    const sources = Array.from(
+      { length: totalChunks },
+      (_unused, index) =>
+        new CopySourceOptions({ Bucket: this.bucket, Object: this.partKey(objectKey, index) }),
+    );
+    const destination = new CopyDestinationOptions({
+      Bucket: this.bucket,
+      Object: objectKey,
+      Headers: { 'Content-Type': contentType },
+    });
+    await this.client.composeObject(destination, sources);
+  }
+
+  async removeParts(objectKey: string, totalChunks: number): Promise<void> {
+    await Promise.all(
+      Array.from({ length: totalChunks }, async (_unused, index) => {
+        await this.client.removeObject(this.bucket, this.partKey(objectKey, index)).catch(() => undefined);
+      }),
+    );
   }
 }

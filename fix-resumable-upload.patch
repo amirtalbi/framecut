@@ -1,0 +1,817 @@
+diff --git a/apps/backend/package.json b/apps/backend/package.json
+index a515b7e..316ed5c 100644
+--- a/apps/backend/package.json
++++ b/apps/backend/package.json
+@@ -27,6 +27,7 @@
+     "bullmq": "^5.15.10",
+     "class-transformer": "^0.5.1",
+     "class-validator": "^0.14.1",
++    "express": "^4.21.0",
+     "helmet": "^8.0.0",
+     "ioredis": "^5.4.1",
+     "joi": "^17.13.3",
+@@ -38,6 +39,7 @@
+   },
+   "devDependencies": {
+     "@types/bcryptjs": "^2.4.6",
++    "@types/express": "^4.17.21",
+     "@types/node": "^22.7.4",
+     "@types/nodemailer": "^6.4.16",
+     "@typescript-eslint/eslint-plugin": "^8.8.0",
+diff --git a/apps/backend/src/main.ts b/apps/backend/src/main.ts
+index 3e7d0af..d13fb50 100644
+--- a/apps/backend/src/main.ts
++++ b/apps/backend/src/main.ts
+@@ -3,12 +3,19 @@ import { ValidationPipe } from '@nestjs/common';
+ import { NestFactory } from '@nestjs/core';
+ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+ import helmet from 'helmet';
++import { raw } from 'express';
+ import { AppModule } from './app.module.js';
+ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter.js';
+ 
++const MAX_CHUNK_UPLOAD_BYTES = 20 * 1024 * 1024;
++
+ async function bootstrap(): Promise<void> {
+   const app = await NestFactory.create(AppModule, { cors: false });
+   app.use(helmet());
++  app.use(
++    '/videos/:id/chunks/:index',
++    raw({ type: '*/*', limit: MAX_CHUNK_UPLOAD_BYTES }),
++  );
+   const frontendUrl = process.env['FRONTEND_URL'];
+   app.enableCors({
+     origin: frontendUrl === undefined ? false : frontendUrl,
+diff --git a/apps/backend/src/storage/storage.service.ts b/apps/backend/src/storage/storage.service.ts
+index 61d6486..acb57f2 100644
+--- a/apps/backend/src/storage/storage.service.ts
++++ b/apps/backend/src/storage/storage.service.ts
+@@ -1,5 +1,5 @@
+ import { Injectable, OnModuleInit } from '@nestjs/common';
+-import { Client, PostPolicy } from 'minio';
++import { Client, CopyDestinationOptions, CopySourceOptions, PostPolicy } from 'minio';
+ import { appConfig } from '../config/env.js';
+ 
+ export interface UploadForm {
+@@ -8,6 +8,7 @@ export interface UploadForm {
+ }
+ 
+ const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024;
++export const MIN_CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // minimum S3/MinIO compose part size
+ 
+ @Injectable()
+ export class StorageService implements OnModuleInit {
+@@ -91,4 +92,42 @@ export class StorageService implements OnModuleInit {
+       'Content-Type': contentType ?? 'application/octet-stream',
+     });
+   }
++
++  partKey(objectKey: string, index: number): string {
++    return `${objectKey}.part.${String(index).padStart(6, '0')}`;
++  }
++
++  async uploadPart(objectKey: string, index: number, body: Buffer, contentType: string): Promise<void> {
++    await this.ensureBucket();
++    await this.client.putObject(this.bucket, this.partKey(objectKey, index), body, body.length, {
++      'Content-Type': contentType,
++    });
++  }
++
++  async partExists(objectKey: string, index: number): Promise<boolean> {
++    return this.objectExists(this.partKey(objectKey, index));
++  }
++
++  async composeParts(objectKey: string, totalChunks: number, contentType: string): Promise<void> {
++    await this.ensureBucket();
++    const sources = Array.from(
++      { length: totalChunks },
++      (_unused, index) =>
++        new CopySourceOptions({ Bucket: this.bucket, Object: this.partKey(objectKey, index) }),
++    );
++    const destination = new CopyDestinationOptions({
++      Bucket: this.bucket,
++      Object: objectKey,
++      Headers: { 'Content-Type': contentType },
++    });
++    await this.client.composeObject(destination, sources);
++  }
++
++  async removeParts(objectKey: string, totalChunks: number): Promise<void> {
++    await Promise.all(
++      Array.from({ length: totalChunks }, async (_unused, index) => {
++        await this.client.removeObject(this.bucket, this.partKey(objectKey, index)).catch(() => undefined);
++      }),
++    );
++  }
+ }
+\ No newline at end of file
+diff --git a/apps/backend/src/videos/videos.controller.ts b/apps/backend/src/videos/videos.controller.ts
+index 34da0c8..83c14a9 100644
+--- a/apps/backend/src/videos/videos.controller.ts
++++ b/apps/backend/src/videos/videos.controller.ts
+@@ -1,5 +1,6 @@
+-import { Body, Controller, Delete, Get, Param, Post, Req } from '@nestjs/common';
+-import { IsNotEmpty, IsString } from 'class-validator';
++import { BadRequestException, Body, Controller, Delete, Get, Param, Post, Put, Req } from '@nestjs/common';
++import { Throttle } from '@nestjs/throttler';
++import { IsInt, IsNotEmpty, IsString, Max, Min } from 'class-validator';
+ import { VideosService } from './videos.service.js';
+ 
+ class UploadUrlDto {
+@@ -12,6 +13,26 @@ class UploadUrlDto {
+   filename!: string;
+ }
+ 
++class InitChunksDto {
++  @IsInt()
++  @Min(1)
++  @Max(5000)
++  totalChunks!: number;
++
++  @IsInt()
++  @Min(1)
++  chunkSizeBytes!: number;
++
++  @IsString()
++  @IsNotEmpty()
++  contentType!: string;
++}
++
++interface RawBodyRequest {
++  user: { sub: string };
++  body: Buffer;
++}
++
+ @Controller('/videos')
+ export class VideosController {
+   constructor(private readonly videosService: VideosService) {}
+@@ -26,6 +47,41 @@ export class VideosController {
+     return this.videosService.confirmUpload(request.user.sub, id);
+   }
+ 
++  @Post('/:id/chunks/init')
++  initChunks(
++    @Req() request: { user: { sub: string } },
++    @Param('id') id: string,
++    @Body() dto: InitChunksDto,
++  ) {
++    return this.videosService.initChunkedUpload(
++      request.user.sub,
++      id,
++      dto.totalChunks,
++      dto.chunkSizeBytes,
++      dto.contentType,
++    );
++  }
++
++  @Get('/:id/chunks')
++  getChunksStatus(@Req() request: { user: { sub: string } }, @Param('id') id: string) {
++    return this.videosService.getChunksStatus(request.user.sub, id);
++  }
++
++  @Put('/:id/chunks/:index')
++  @Throttle({ default: { limit: 200, ttl: 60000 } })
++  uploadChunk(@Req() request: RawBodyRequest, @Param('id') id: string, @Param('index') index: string) {
++    const parsedIndex = Number(index);
++    if (!Number.isInteger(parsedIndex) || parsedIndex < 0) {
++      throw new BadRequestException('Invalid chunk index');
++    }
++    return this.videosService.uploadChunk(request.user.sub, id, parsedIndex, request.body);
++  }
++
++  @Post('/:id/chunks/complete')
++  completeChunks(@Req() request: { user: { sub: string } }, @Param('id') id: string) {
++    return this.videosService.completeChunkedUpload(request.user.sub, id);
++  }
++
+   @Get('/:id')
+   get(@Req() request: { user: { sub: string } }, @Param('id') id: string) {
+     return this.videosService.get(request.user.sub, id);
+diff --git a/apps/backend/src/videos/videos.service.ts b/apps/backend/src/videos/videos.service.ts
+index adf8731..038b8fd 100644
+--- a/apps/backend/src/videos/videos.service.ts
++++ b/apps/backend/src/videos/videos.service.ts
+@@ -2,7 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException
+ import { randomUUID } from 'node:crypto';
+ import { PrismaService } from '../prisma/prisma.service.js';
+ import { TranscodeQueueService } from '../queue/queue.service.js';
+-import { StorageService } from '../storage/storage.service.js';
++import { StorageService, MIN_CHUNK_SIZE_BYTES } from '../storage/storage.service.js';
+ import { RedisService } from '../redis/redis.service.js';
+ 
+ function extensionFromFilename(filename: string): string {
+@@ -113,6 +113,138 @@ export class VideosService {
+     return { ok: true };
+   }
+ 
++  async initChunkedUpload(
++    ownerId: string,
++    videoId: string,
++    totalChunks: number,
++    chunkSizeBytes: number,
++    contentType: string,
++  ) {
++    const video = await this.prisma.video.findUnique({ where: { id: videoId }, include: { project: true } });
++    if (video === null) {
++      throw new NotFoundException('Video not found');
++    }
++    if (video.project.ownerId !== ownerId) {
++      throw new ForbiddenException('Not your video');
++    }
++    if (video.status !== 'PENDING') {
++      throw new BadRequestException('Video is not pending upload');
++    }
++    if (!contentType.startsWith('video/')) {
++      throw new BadRequestException('Invalid content type');
++    }
++
++    await this.redis.set(
++      `upload-session:${videoId}`,
++      JSON.stringify({ totalChunks, chunkSizeBytes, contentType }),
++      24 * 60 * 60,
++    );
++
++    return { ok: true };
++  }
++
++  async getChunksStatus(ownerId: string, videoId: string) {
++    const video = await this.prisma.video.findUnique({ where: { id: videoId }, include: { project: true } });
++    if (video === null) {
++      throw new NotFoundException('Video not found');
++    }
++    if (video.project.ownerId !== ownerId) {
++      throw new ForbiddenException('Not your video');
++    }
++
++    const uploadedIndexes = await this.redis.smembers(`upload-chunks:${videoId}`);
++    return { uploadedIndexes: uploadedIndexes.map((value) => Number(value)) };
++  }
++
++  async uploadChunk(ownerId: string, videoId: string, index: number, body: Buffer): Promise<{ ok: true }> {
++    const video = await this.prisma.video.findUnique({ where: { id: videoId }, include: { project: true } });
++    if (video === null) {
++      throw new NotFoundException('Video not found');
++    }
++    if (video.project.ownerId !== ownerId) {
++      throw new ForbiddenException('Not your video');
++    }
++    if (video.status !== 'PENDING') {
++      throw new BadRequestException('Video is not pending upload');
++    }
++
++    const sessionRaw = await this.redis.get(`upload-session:${videoId}`);
++    if (sessionRaw === null) {
++      throw new BadRequestException('No upload session, call chunks/init first');
++    }
++    const session = JSON.parse(sessionRaw) as {
++      totalChunks: number;
++      chunkSizeBytes: number;
++      contentType: string;
++    };
++
++    if (index < 0 || index >= session.totalChunks) {
++      throw new BadRequestException('Chunk index out of range');
++    }
++    if (!Buffer.isBuffer(body) || body.length === 0) {
++      throw new BadRequestException('Empty chunk body');
++    }
++
++    const isLastChunk = index === session.totalChunks - 1;
++    if (!isLastChunk && body.length < MIN_CHUNK_SIZE_BYTES) {
++      throw new BadRequestException(`Non-final chunks must be at least ${MIN_CHUNK_SIZE_BYTES} bytes`);
++    }
++
++    await this.storage.uploadPart(video.minioKey, index, body, session.contentType);
++    await this.redis.sadd(`upload-chunks:${videoId}`, String(index));
++
++    return { ok: true };
++  }
++
++  async completeChunkedUpload(ownerId: string, videoId: string) {
++    const video = await this.prisma.video.findUnique({ where: { id: videoId }, include: { project: true } });
++    if (video === null) {
++      throw new NotFoundException('Video not found');
++    }
++    if (video.project.ownerId !== ownerId) {
++      throw new ForbiddenException('Not your video');
++    }
++    if (video.status !== 'PENDING') {
++      return { ok: true };
++    }
++
++    const sessionRaw = await this.redis.get(`upload-session:${videoId}`);
++    if (sessionRaw === null) {
++      throw new BadRequestException('No upload session, call chunks/init first');
++    }
++    const session = JSON.parse(sessionRaw) as {
++      totalChunks: number;
++      chunkSizeBytes: number;
++      contentType: string;
++    };
++
++    const uploadedIndexes = await this.redis.smembers(`upload-chunks:${videoId}`);
++    if (uploadedIndexes.length !== session.totalChunks) {
++      throw new BadRequestException(
++        `Missing chunks: ${uploadedIndexes.length}/${session.totalChunks} uploaded`,
++      );
++    }
++
++    await this.storage.composeParts(video.minioKey, session.totalChunks, session.contentType);
++    await this.storage.removeParts(video.minioKey, session.totalChunks);
++    await this.redis.del(`upload-session:${videoId}`);
++    await this.redis.del(`upload-chunks:${videoId}`);
++
++    await this.prisma.video.update({ where: { id: video.id }, data: { status: 'TRANSCODING' } });
++    await this.queue.enqueueTranscode(video.id);
++
++    await this.redis.publish(
++      'framecut-events',
++      JSON.stringify({
++        type: 'project:updated',
++        room: `project:${video.projectId}`,
++        payload: { projectId: video.projectId },
++      }),
++    );
++
++    return { ok: true };
++  }
++
+   async get(ownerId: string, videoId: string) {
+     const video = await this.prisma.video.findUnique({
+       where: { id: videoId },
+diff --git a/apps/frontend/composables/useUpload.ts b/apps/frontend/composables/useUpload.ts
+index 4f37c2b..77f22a4 100644
+--- a/apps/frontend/composables/useUpload.ts
++++ b/apps/frontend/composables/useUpload.ts
+@@ -4,61 +4,108 @@ export interface UploadProgress {
+   percentage: number;
+ }
+ 
++const CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
++const MAX_RETRIES_PER_CHUNK = 3;
++
++async function putChunk(url: string, headers: Record<string, string>, chunk: Blob): Promise<void> {
++  return new Promise((resolve, reject) => {
++    const xhr = new XMLHttpRequest();
++    xhr.open('PUT', url);
++    for (const [key, value] of Object.entries(headers)) {
++      xhr.setRequestHeader(key, value);
++    }
++
++    xhr.onload = () => {
++      if (xhr.status >= 200 && xhr.status < 300) {
++        resolve();
++        return;
++      }
++      reject(new Error(`Chunk upload failed with status ${xhr.status}`));
++    };
++    xhr.onerror = () => reject(new Error('Network error during chunk upload'));
++    xhr.send(chunk);
++  });
++}
++
+ export function useUpload() {
+   const api = useApi();
++  const config = useRuntimeConfig();
+ 
+-  async function requestUploadUrl(projectId: string, filename: string): Promise<{ videoId: string; uploadUrl: string; fields: Record<string, string> }> {
+-    return api<{ videoId: string; uploadUrl: string; fields: Record<string, string> }>('/videos/upload-url', {
++  async function uploadChunked(
++    projectId: string,
++    file: File,
++    onProgress?: (progress: UploadProgress) => void,
++  ): Promise<string> {
++    const { videoId } = await api<{ videoId: string }>('/videos/upload-url', {
+       method: 'POST',
+-      body: { projectId, filename },
++      body: { projectId, filename: file.name },
+     });
+-  }
+ 
+-  function putFile(uploadUrl: string, fields: Record<string, string>, file: File, onProgress?: (progress: UploadProgress) => void): Promise<void> {
+-    return new Promise((resolve, reject) => {
+-      const formData = new FormData();
+-      for (const [key, value] of Object.entries(fields)) {
+-        formData.append(key, value);
++    const contentType = file.type.length > 0 ? file.type : 'video/mp4';
++    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE_BYTES));
++
++    await api(`/videos/${videoId}/chunks/init`, {
++      method: 'POST',
++      body: { totalChunks, chunkSizeBytes: CHUNK_SIZE_BYTES, contentType },
++    });
++
++    const { uploadedIndexes } = await api<{ uploadedIndexes: number[] }>(`/videos/${videoId}/chunks`, {
++      method: 'GET',
++    });
++    const alreadyUploaded = new Set(uploadedIndexes);
++
++    const authStore = useAuthStore();
++    let uploadedBytes = alreadyUploaded.size * CHUNK_SIZE_BYTES;
++    onProgress?.({
++      loaded: uploadedBytes,
++      total: file.size,
++      percentage: Math.round((uploadedBytes / file.size) * 100),
++    });
++
++    for (let index = 0; index < totalChunks; index += 1) {
++      if (alreadyUploaded.has(index)) {
++        continue;
+       }
+-      formData.append('file', file);
+-
+-      const xhr = new XMLHttpRequest();
+-      xhr.open('POST', uploadUrl);
+-
+-      xhr.upload.onprogress = (event) => {
+-        if (event.lengthComputable) {
+-          onProgress?.({
+-            loaded: event.loaded,
+-            total: event.total,
+-            percentage: Math.round((event.loaded / event.total) * 100),
+-          });
+-        }
+-      };
+ 
+-      xhr.onload = () => {
+-        if (xhr.status >= 200 && xhr.status < 300) {
+-          resolve();
+-          return;
++      const start = index * CHUNK_SIZE_BYTES;
++      const end = Math.min(start + CHUNK_SIZE_BYTES, file.size);
++      const chunk = file.slice(start, end);
++
++      let attempt = 0;
++      let lastError: Error | null = null;
++      let uploaded = false;
++      while (attempt < MAX_RETRIES_PER_CHUNK && !uploaded) {
++        try {
++          await putChunk(
++            `${config.public.apiUrl}/videos/${videoId}/chunks/${index}`,
++            {
++              Authorization: `Bearer ${authStore.accessToken ?? ''}`,
++              'Content-Type': 'application/octet-stream',
++            },
++            chunk,
++          );
++          uploaded = true;
++        } catch (error) {
++          attempt += 1;
++          lastError = error instanceof Error ? error : new Error('Chunk upload failed');
+         }
++      }
+ 
+-        reject(new Error(`Upload failed with status ${xhr.status}`));
+-      };
++      if (!uploaded) {
++        throw lastError ?? new Error('Chunk upload failed');
++      }
+ 
+-      xhr.onerror = () => reject(new Error('Network error during upload'));
+-      xhr.send(formData);
+-    });
+-  }
++      uploadedBytes = Math.min(uploadedBytes + chunk.size, file.size);
++      onProgress?.({
++        loaded: uploadedBytes,
++        total: file.size,
++        percentage: Math.round((uploadedBytes / file.size) * 100),
++      });
++    }
+ 
+-  async function uploadVideo(
+-    projectId: string,
+-    file: File,
+-    onProgress?: (progress: UploadProgress) => void,
+-  ): Promise<string> {
+-    const { videoId, uploadUrl, fields } = await requestUploadUrl(projectId, file.name);
+-    await putFile(uploadUrl, fields, file, onProgress);
+-    await api(`/videos/${videoId}/confirm-upload`, { method: 'POST' });
++    await api(`/videos/${videoId}/chunks/complete`, { method: 'POST' });
+     return videoId;
+   }
+ 
+-  return { uploadVideo };
+-}
+\ No newline at end of file
++  return { uploadVideo: uploadChunked };
++}
+diff --git a/apps/frontend/package.json b/apps/frontend/package.json
+index cca4434..d7c0e63 100644
+--- a/apps/frontend/package.json
++++ b/apps/frontend/package.json
+@@ -21,6 +21,7 @@
+     "@types/node": "^22.7.4",
+     "eslint": "^9.12.0",
+     "nuxt": "^3.13.0",
+-    "typescript": "^5.6.3"
++    "typescript": "^5.6.3",
++    "vue-tsc": "^3.3.6"
+   }
+ }
+\ No newline at end of file
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index af06f4d..ca0edb8 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -52,6 +52,9 @@ importers:
+       class-validator:
+         specifier: ^0.14.1
+         version: 0.14.4
++      express:
++        specifier: ^4.21.0
++        version: 4.22.1
+       helmet:
+         specifier: ^8.0.0
+         version: 8.2.0
+@@ -80,6 +83,9 @@ importers:
+       '@types/bcryptjs':
+         specifier: ^2.4.6
+         version: 2.4.6
++      '@types/express':
++        specifier: ^4.17.21
++        version: 4.17.25
+       '@types/node':
+         specifier: ^22.7.4
+         version: 22.20.0
+@@ -137,10 +143,13 @@ importers:
+         version: 9.39.4(jiti@1.21.7)
+       nuxt:
+         specifier: ^3.13.0
+-        version: 3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)(yaml@2.9.0)
++        version: 3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue-tsc@3.3.6(typescript@5.9.3))(xml2js@0.6.2)(yaml@2.9.0)
+       typescript:
+         specifier: ^5.6.3
+         version: 5.9.3
++      vue-tsc:
++        specifier: ^3.3.6
++        version: 3.3.6(typescript@5.9.3)
+ 
+ packages:
+ 
+@@ -2067,27 +2076,60 @@ packages:
+   '@types/bcryptjs@2.4.6':
+     resolution: {integrity: sha512-9xlo6R2qDs5uixm0bcIqCeMCE6HiQsIyel9KQySStiyqNl2tnj2mP3DX1Nf56MD6KMenNNlBBsy3LJ7gUEQPXQ==}
+ 
++  '@types/body-parser@1.19.6':
++    resolution: {integrity: sha512-HLFeCYgz89uk22N5Qg3dvGvsv46B8GLvKKo1zKG4NybA8U2DiEO3w9lqGg29t/tfLRJpJ6iQxnVw4OnB7MoM9g==}
++
++  '@types/connect@3.4.38':
++    resolution: {integrity: sha512-K6uROf1LD88uDQqJCktA4yzL1YYAK6NgfsI0v/mTgyPKWsX1CnJ0XPSDhViejru1GcRkLWb8RlzFYJRqGUbaug==}
++
+   '@types/cors@2.8.19':
+     resolution: {integrity: sha512-mFNylyeyqN93lfe/9CSxOGREz8cpzAhH+E93xJ4xWQf62V8sQ/24reV2nyzUWM6H6Xji+GGHpkbLe7pVoUEskg==}
+ 
+   '@types/estree@1.0.9':
+     resolution: {integrity: sha512-GhdPgy1el4/ImP05X05Uw4cw2/M93BCUmnEvWZNStlCzEKME4Fkk+YpoA5OiHNQmoS7Cafb8Xa3Pya8m1Qrzeg==}
+ 
++  '@types/express-serve-static-core@4.19.8':
++    resolution: {integrity: sha512-02S5fmqeoKzVZCHPZid4b8JH2eM5HzQLZWN2FohQEy/0eXTq8VXZfSN6Pcr3F6N9R/vNrj7cpgbhjie6m/1tCA==}
++
++  '@types/express@4.17.25':
++    resolution: {integrity: sha512-dVd04UKsfpINUnK0yBoYHDF3xu7xVH4BuDotC/xGuycx4CgbP48X/KF/586bcObxT0HENHXEU8Nqtu6NR+eKhw==}
++
++  '@types/http-errors@2.0.5':
++    resolution: {integrity: sha512-r8Tayk8HJnX0FztbZN7oVqGccWgw98T/0neJphO91KkmOzug1KkofZURD4UaD5uH8AqcFLfdPErnBod0u71/qg==}
++
+   '@types/json-schema@7.0.15':
+     resolution: {integrity: sha512-5+fP8P8MFNC+AyZCDxrB2pkZFPGzqQWUzpSeuuVLvm8VMcorNYavBqoFcxK8bQz4Qsbn4oUEEem4wDLfcysGHA==}
+ 
+   '@types/jsonwebtoken@9.0.5':
+     resolution: {integrity: sha512-VRLSGzik+Unrup6BsouBeHsf4d1hOEgYWTm/7Nmw1sXoN1+tRly/Gy/po3yeahnP4jfnQWWAhQAqcNfH7ngOkA==}
+ 
++  '@types/mime@1.3.5':
++    resolution: {integrity: sha512-/pyBZWSLD2n0dcHE3hq8s8ZvcETHtEuF+3E7XVt0Ig2nvsVQXdghHVcEkIWjy9A0wKfTn97a/PSDYohKIlnP/w==}
++
+   '@types/node@22.20.0':
+     resolution: {integrity: sha512-QWlFW2wf3nTjC13/DqRnBpR4ZO36VJH/JVBkA/vcnmbTBNQIlnObqyqZE1tUR7+Ni23Lda8R1BxMfbXRpCUx5g==}
+ 
+   '@types/nodemailer@6.4.24':
+     resolution: {integrity: sha512-Ww4u0rT9wQNXh4JiQaIwx3QWdcOFXzOjQA2zc+jtFYNmQiT4mIUqcDin51bDFdkzKubFnQCZNK7FIHlPKQ/q9w==}
+ 
++  '@types/qs@6.15.1':
++    resolution: {integrity: sha512-GZHUBZR9hckSUhrxmp1nG6NwdpM9fCunJwyThLW1X3AyHgd9IlHb6VANpQQqDr2o/qQp6McZ3y/IA2rVzKzSbw==}
++
++  '@types/range-parser@1.2.7':
++    resolution: {integrity: sha512-hKormJbkJqzQGhziax5PItDUTMAM9uE2XXQmM37dyd4hVM+5aVl7oVxMVUiVQn2oCQFN/LKCZdvSM0pFRqbSmQ==}
++
+   '@types/resolve@1.20.2':
+     resolution: {integrity: sha512-60BCwRFOZCQhDncwQdxxeOEEkbc5dIMccYLwbxsS4TUNeVECQ/pBJ0j09mrHOl/JJvpRPGwO9SvE4nR2Nb/a4Q==}
+ 
++  '@types/send@0.17.6':
++    resolution: {integrity: sha512-Uqt8rPBE8SY0RK8JB1EzVOIZ32uqy8HwdxCnoCOsYrvnswqmFZ/k+9Ikidlk/ImhsdvBsloHbAlewb2IEBV/Og==}
++
++  '@types/send@1.2.1':
++    resolution: {integrity: sha512-arsCikDvlU99zl1g69TcAB3mzZPpxgw0UQnaHeC1Nwb015xp8bknZv5rIfri9xTOcMuaVgvabfIRA7PSZVuZIQ==}
++
++  '@types/serve-static@1.15.10':
++    resolution: {integrity: sha512-tRs1dB+g8Itk72rlSI2ZrW6vZg0YrLI81iQSTkMmOqnqCaNr/8Ek4VwWcN5vZgCYWbg/JJSGBlUaYGAOP73qBw==}
++
+   '@types/validator@13.15.10':
+     resolution: {integrity: sha512-T8L6i7wCuyoK8A/ZeLYt1+q0ty3Zb9+qbSSvrIVitzT3YjZqkTZ40IbRsPanlB4h1QB3JVL1SYCdR6ngtFYcuA==}
+ 
+@@ -2215,6 +2257,9 @@ packages:
+   '@volar/source-map@2.4.28':
+     resolution: {integrity: sha512-yX2BDBqJkRXfKw8my8VarTyjv48QwxdJtvRgUpNE5erCsgEUdI2DsLbpa+rOQVAJYshY99szEcRDmyHbF10ggQ==}
+ 
++  '@volar/typescript@2.4.28':
++    resolution: {integrity: sha512-Ja6yvWrbis2QtN4ClAKreeUZPVYMARDYZl9LMEv1iQ1QdepB6wn0jTRxA9MftYmYa4DQ4k/DaSZpFPUfxl8giw==}
++
+   '@vue-macros/common@1.16.1':
+     resolution: {integrity: sha512-Pn/AWMTjoMYuquepLZP813BIcq8DTZiNCoaceuNlvaYuOTd8DqBZWc5u0uOMQZMInwME1mdSmmBAcTluiV9Jtg==}
+     engines: {node: '>=16.14.0'}
+@@ -5537,6 +5582,12 @@ packages:
+     peerDependencies:
+       vue: ^3.5.0
+ 
++  vue-tsc@3.3.6:
++    resolution: {integrity: sha512-ERXGgbKSBGFUkavrJ1Iwj0ZVxKqB/5UOx65IXy7fPf2UsoI21n3ssQLwdvx8xyUGgJe9PvSZTM/FYzIdwUDPFA==}
++    hasBin: true
++    peerDependencies:
++      typescript: '>=5.0.0'
++
+   vue@3.5.39:
+     resolution: {integrity: sha512-xmZCYabFGcirU8r0fTuvl/LICc1OU620rnqepaJDL/a141ZigkG7AyaxQLdqJ02ZRYzWe6YPaDHeQx7MfknQfA==}
+     peerDependencies:
+@@ -6694,7 +6745,7 @@ snapshots:
+     transitivePeerDependencies:
+       - magicast
+ 
+-  '@nuxt/nitro-server@3.21.8(db0@0.3.4)(esbuild@0.28.1)(ioredis@5.11.1)(magicast@0.5.3)(nuxt@3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)(yaml@2.9.0))(oxc-parser@0.132.0)(rollup@4.62.2)(srvx@0.11.21)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)':
++  '@nuxt/nitro-server@3.21.8(db0@0.3.4)(esbuild@0.28.1)(ioredis@5.11.1)(magicast@0.5.3)(nuxt@3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue-tsc@3.3.6(typescript@5.9.3))(xml2js@0.6.2)(yaml@2.9.0))(oxc-parser@0.132.0)(rollup@4.62.2)(srvx@0.11.21)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)':
+     dependencies:
+       '@nuxt/devalue': 2.0.2
+       '@nuxt/kit': 3.21.8(magicast@0.5.3)
+@@ -6712,7 +6763,7 @@ snapshots:
+       klona: 2.0.6
+       mocked-exports: 0.1.1
+       nitropack: 2.13.4(oxc-parser@0.132.0)(srvx@0.11.21)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)
+-      nuxt: 3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)(yaml@2.9.0)
++      nuxt: 3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue-tsc@3.3.6(typescript@5.9.3))(xml2js@0.6.2)(yaml@2.9.0)
+       ohash: 2.0.11
+       pathe: 2.0.3
+       pkg-types: 2.3.1
+@@ -6787,7 +6838,7 @@ snapshots:
+       rc9: 3.0.1
+       std-env: 4.1.0
+ 
+-  '@nuxt/vite-builder@3.21.8(@types/node@22.20.0)(eslint@9.39.4(jiti@1.21.7))(magicast@0.5.3)(nuxt@3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)(yaml@2.9.0))(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vue@3.5.39(typescript@5.9.3))(yaml@2.9.0)':
++  '@nuxt/vite-builder@3.21.8(@types/node@22.20.0)(eslint@9.39.4(jiti@1.21.7))(magicast@0.5.3)(nuxt@3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue-tsc@3.3.6(typescript@5.9.3))(xml2js@0.6.2)(yaml@2.9.0))(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vue-tsc@3.3.6(typescript@5.9.3))(vue@3.5.39(typescript@5.9.3))(yaml@2.9.0)':
+     dependencies:
+       '@nuxt/kit': 3.21.8(magicast@0.5.3)
+       '@rollup/plugin-replace': 6.0.3(rollup@4.62.2)
+@@ -6806,7 +6857,7 @@ snapshots:
+       magic-string: 0.30.21
+       mlly: 1.8.2
+       mocked-exports: 0.1.1
+-      nuxt: 3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)(yaml@2.9.0)
++      nuxt: 3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue-tsc@3.3.6(typescript@5.9.3))(xml2js@0.6.2)(yaml@2.9.0)
+       nypm: 0.6.8
+       ohash: 2.0.11
+       pathe: 2.0.3
+@@ -6819,7 +6870,7 @@ snapshots:
+       unenv: 2.0.0-rc.24
+       vite: 7.3.6(@types/node@22.20.0)(jiti@1.21.7)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0)
+       vite-node: 5.3.0(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0)
+-      vite-plugin-checker: 0.13.0(eslint@9.39.4(jiti@1.21.7))(optionator@0.9.4)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))
++      vite-plugin-checker: 0.13.0(eslint@9.39.4(jiti@1.21.7))(optionator@0.9.4)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue-tsc@3.3.6(typescript@5.9.3))
+       vue: 3.5.39(typescript@5.9.3)
+       vue-bundle-renderer: 2.3.1
+     optionalDependencies:
+@@ -7469,18 +7520,45 @@ snapshots:
+ 
+   '@types/bcryptjs@2.4.6': {}
+ 
++  '@types/body-parser@1.19.6':
++    dependencies:
++      '@types/connect': 3.4.38
++      '@types/node': 22.20.0
++
++  '@types/connect@3.4.38':
++    dependencies:
++      '@types/node': 22.20.0
++
+   '@types/cors@2.8.19':
+     dependencies:
+       '@types/node': 22.20.0
+ 
+   '@types/estree@1.0.9': {}
+ 
++  '@types/express-serve-static-core@4.19.8':
++    dependencies:
++      '@types/node': 22.20.0
++      '@types/qs': 6.15.1
++      '@types/range-parser': 1.2.7
++      '@types/send': 1.2.1
++
++  '@types/express@4.17.25':
++    dependencies:
++      '@types/body-parser': 1.19.6
++      '@types/express-serve-static-core': 4.19.8
++      '@types/qs': 6.15.1
++      '@types/serve-static': 1.15.10
++
++  '@types/http-errors@2.0.5': {}
++
+   '@types/json-schema@7.0.15': {}
+ 
+   '@types/jsonwebtoken@9.0.5':
+     dependencies:
+       '@types/node': 22.20.0
+ 
++  '@types/mime@1.3.5': {}
++
+   '@types/node@22.20.0':
+     dependencies:
+       undici-types: 6.21.0
+@@ -7489,8 +7567,27 @@ snapshots:
+     dependencies:
+       '@types/node': 22.20.0
+ 
++  '@types/qs@6.15.1': {}
++
++  '@types/range-parser@1.2.7': {}
++
+   '@types/resolve@1.20.2': {}
+ 
++  '@types/send@0.17.6':
++    dependencies:
++      '@types/mime': 1.3.5
++      '@types/node': 22.20.0
++
++  '@types/send@1.2.1':
++    dependencies:
++      '@types/node': 22.20.0
++
++  '@types/serve-static@1.15.10':
++    dependencies:
++      '@types/http-errors': 2.0.5
++      '@types/node': 22.20.0
++      '@types/send': 0.17.6
++
+   '@types/validator@13.15.10': {}
+ 
+   '@types/web-bluetooth@0.0.20': {}
+@@ -7679,6 +7776,12 @@ snapshots:
+ 
+   '@volar/source-map@2.4.28': {}
+ 
++  '@volar/typescript@2.4.28':
++    dependencies:
++      '@volar/language-core': 2.4.28
++      path-browserify: 1.0.1
++      vscode-uri: 3.1.0
++
+   '@vue-macros/common@1.16.1(vue@3.5.39(typescript@5.9.3))':
+     dependencies:
+       '@vue/compiler-sfc': 3.5.39
+@@ -9870,16 +9973,16 @@ snapshots:
+     dependencies:
+       boolbase: 1.0.0
+ 
+-  nuxt@3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)(yaml@2.9.0):
++  nuxt@3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue-tsc@3.3.6(typescript@5.9.3))(xml2js@0.6.2)(yaml@2.9.0):
+     dependencies:
+       '@dxup/nuxt': 0.4.1(magicast@0.5.3)(typescript@5.9.3)
+       '@nuxt/cli': 3.36.1(@nuxt/schema@3.21.8)(cac@6.7.14)(magicast@0.5.3)
+       '@nuxt/devtools': 3.2.4(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue@3.5.39(typescript@5.9.3))
+       '@nuxt/kit': 3.21.8(magicast@0.5.3)
+-      '@nuxt/nitro-server': 3.21.8(db0@0.3.4)(esbuild@0.28.1)(ioredis@5.11.1)(magicast@0.5.3)(nuxt@3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)(yaml@2.9.0))(oxc-parser@0.132.0)(rollup@4.62.2)(srvx@0.11.21)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)
++      '@nuxt/nitro-server': 3.21.8(db0@0.3.4)(esbuild@0.28.1)(ioredis@5.11.1)(magicast@0.5.3)(nuxt@3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue-tsc@3.3.6(typescript@5.9.3))(xml2js@0.6.2)(yaml@2.9.0))(oxc-parser@0.132.0)(rollup@4.62.2)(srvx@0.11.21)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)
+       '@nuxt/schema': 3.21.8
+       '@nuxt/telemetry': 2.8.0(@nuxt/kit@3.21.8(magicast@0.5.3))
+-      '@nuxt/vite-builder': 3.21.8(@types/node@22.20.0)(eslint@9.39.4(jiti@1.21.7))(magicast@0.5.3)(nuxt@3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(xml2js@0.6.2)(yaml@2.9.0))(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vue@3.5.39(typescript@5.9.3))(yaml@2.9.0)
++      '@nuxt/vite-builder': 3.21.8(@types/node@22.20.0)(eslint@9.39.4(jiti@1.21.7))(magicast@0.5.3)(nuxt@3.21.8(@parcel/watcher@2.5.6)(@types/node@22.20.0)(@vue/compiler-sfc@3.5.39)(cac@6.7.14)(db0@0.3.4)(esbuild@0.28.1)(eslint@9.39.4(jiti@1.21.7))(ioredis@5.11.1)(magicast@0.5.3)(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(srvx@0.11.21)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue-tsc@3.3.6(typescript@5.9.3))(xml2js@0.6.2)(yaml@2.9.0))(optionator@0.9.4)(rollup-plugin-visualizer@7.0.1(rollup@4.62.2))(rollup@4.62.2)(terser@5.48.0)(tsx@4.23.0)(typescript@5.9.3)(vue-tsc@3.3.6(typescript@5.9.3))(vue@3.5.39(typescript@5.9.3))(yaml@2.9.0)
+       '@unhead/vue': 2.1.15(vue@3.5.39(typescript@5.9.3))
+       '@vue/shared': 3.5.39
+       c12: 3.3.4(magicast@0.5.3)
+@@ -11416,7 +11519,7 @@ snapshots:
+       - tsx
+       - yaml
+ 
+-  vite-plugin-checker@0.13.0(eslint@9.39.4(jiti@1.21.7))(optionator@0.9.4)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0)):
++  vite-plugin-checker@0.13.0(eslint@9.39.4(jiti@1.21.7))(optionator@0.9.4)(typescript@5.9.3)(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0))(vue-tsc@3.3.6(typescript@5.9.3)):
+     dependencies:
+       '@babel/code-frame': 7.29.7
+       chokidar: 4.0.3
+@@ -11432,6 +11535,7 @@ snapshots:
+       eslint: 9.39.4(jiti@1.21.7)
+       optionator: 0.9.4
+       typescript: 5.9.3
++      vue-tsc: 3.3.6(typescript@5.9.3)
+ 
+   vite-plugin-inspect@11.4.1(@nuxt/kit@4.4.8(magicast@0.5.3))(vite@7.3.6(@types/node@22.20.0)(jiti@2.7.0)(terser@5.48.0)(tsx@4.23.0)(yaml@2.9.0)):
+     dependencies:
+@@ -11559,6 +11663,12 @@ snapshots:
+       '@vue/devtools-api': 6.6.4
+       vue: 3.5.39(typescript@5.9.3)
+ 
++  vue-tsc@3.3.6(typescript@5.9.3):
++    dependencies:
++      '@volar/typescript': 2.4.28
++      '@vue/language-core': 3.3.6
++      typescript: 5.9.3
++
+   vue@3.5.39(typescript@5.9.3):
+     dependencies:
+       '@vue/compiler-dom': 3.5.39
