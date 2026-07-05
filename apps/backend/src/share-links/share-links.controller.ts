@@ -1,5 +1,6 @@
 import { Body, Controller, Delete, Get, Param, Post, Req } from '@nestjs/common';
-import { IsIn, IsOptional, IsString } from 'class-validator';
+import { IsDateString, IsIn, IsOptional, IsString } from 'class-validator';
+import { Throttle } from '@nestjs/throttler';
 import { Public } from '../common/public.decorator.js';
 import { ShareLinksService } from './share-links.service.js';
 
@@ -9,10 +10,12 @@ class CreateShareLinkDto {
 
   @IsOptional()
   @IsString()
+  @IsDateString()
   expiresAt?: string;
 }
 
 @Controller()
+@Throttle({ default: { limit: 30, ttl: 60000 } })
 export class ShareLinksController {
   constructor(private readonly shareLinksService: ShareLinksService) {}
 

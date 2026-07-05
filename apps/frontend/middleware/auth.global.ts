@@ -1,4 +1,4 @@
-export default defineNuxtRouteMiddleware((to) => {
+export default defineNuxtRouteMiddleware(async (to) => {
   if (import.meta.server) {
     return;
   }
@@ -9,7 +9,13 @@ export default defineNuxtRouteMiddleware((to) => {
   }
 
   const auth = useAuthStore();
-  auth.bootstrapFromStorage();
+  if (auth.accessToken === null) {
+    const refreshed = await useAuth().refreshSession();
+    if (!refreshed) {
+      return navigateTo('/login');
+    }
+  }
+
   if (auth.accessToken === null) {
     return navigateTo('/login');
   }

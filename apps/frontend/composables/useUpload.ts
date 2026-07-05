@@ -7,20 +7,23 @@ export interface UploadProgress {
 export function useUpload() {
   const api = useApi();
 
-  async function requestUploadUrl(projectId: string, filename: string): Promise<{ videoId: string; uploadUrl: string }> {
-    return api<{ videoId: string; uploadUrl: string }>('/videos/upload-url', {
+  async function requestUploadUrl(projectId: string, filename: string): Promise<{ videoId: string; uploadUrl: string; fields: Record<string, string> }> {
+    return api<{ videoId: string; uploadUrl: string; fields: Record<string, string> }>('/videos/upload-url', {
       method: 'POST',
       body: { projectId, filename },
     });
   }
 
-  function putFile(uploadUrl: string, file: File, onProgress?: (progress: UploadProgress) => void): Promise<void> {
+  function putFile(uploadUrl: string, fields: Record<string, string>, file: File, onProgress?: (progress: UploadProgress) => void): Promise<void> {
     return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('PUT', uploadUrl);
-      if (file.type.length > 0) {
-        xhr.setRequestHeader('Content-Type', file.type);
+      const formData = new FormData();
+      for (const [key, value] of Object.entries(fields)) {
+        formData.append(key, value);
       }
+      formData.append('file', file);
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', uploadUrl);
 
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable) {
@@ -42,7 +45,7 @@ export function useUpload() {
       };
 
       xhr.onerror = () => reject(new Error('Network error during upload'));
-      xhr.send(file);
+      xhr.send(formData);
     });
   }
 
@@ -51,8 +54,8 @@ export function useUpload() {
     file: File,
     onProgress?: (progress: UploadProgress) => void,
   ): Promise<string> {
-    const { videoId, uploadUrl } = await requestUploadUrl(projectId, file.name);
-    await putFile(uploadUrl, file, onProgress);
+    const { videoId, uploadUrl, fields } = await requestUploadUrl(projectId, file.name);
+    await putFile(uploadUrl, fields, file, onProgress);
     await api(`/videos/${videoId}/confirm-upload`, { method: 'POST' });
     return videoId;
   }

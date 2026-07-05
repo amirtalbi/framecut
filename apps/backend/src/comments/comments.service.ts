@@ -16,28 +16,21 @@ export class CommentsService {
   ) {}
 
   async list(ownerId: string | null, videoId: string, shareToken: string | null) {
-    if (ownerId !== null) {
-      await this.ensureOwnVideo(ownerId, videoId);
-    } else {
-      await this.ensureShareToken(videoId, shareToken);
-    }
+    const video = await this.ensureVideoAccess(ownerId, videoId, shareToken, false);
 
     return this.prisma.comment.findMany({
-      where: { videoId },
+      where: { threadId: video.threadId },
       orderBy: { createdAt: 'asc' },
     });
   }
 
   async create(ownerId: string | null, videoId: string, shareToken: string | null, dto: CreateCommentInput) {
-    if (ownerId !== null) {
-      await this.ensureOwnVideo(ownerId, videoId);
-    } else {
-      await this.ensureShareToken(videoId, shareToken);
-    }
+    const video = await this.ensureVideoAccess(ownerId, videoId, shareToken, true);
 
     const comment = await this.prisma.comment.create({
       data: {
         videoId,
+        threadId: video.threadId,
         timecodeMs: dto.timecodeMs,
         content: dto.content,
         authorName: dto.authorName,
@@ -78,17 +71,24 @@ export class CommentsService {
     return updated;
   }
 
-  private async ensureOwnVideo(ownerId: string, videoId: string): Promise<void> {
+  private async ensureVideoAccess(
+    ownerId: string | null,
+    videoId: string,
+    shareToken: string | null,
+    requiresCommentPermission: boolean,
+  ) {
     const video = await this.prisma.video.findUnique({ where: { id: videoId }, include: { project: true } });
     if (video === null) {
       throw new NotFoundException('Video not found');
     }
-    if (video.project.ownerId !== ownerId) {
-      throw new ForbiddenException('Not your video');
-    }
-  }
 
-  private async ensureShareToken(videoId: string, shareToken: string | null): Promise<void> {
+    if (ownerId !== null) {
+      if (video.project.ownerId !== ownerId) {
+        throw new ForbiddenException('Not your video');
+      }
+      return video;
+    }
+
     if (shareToken === null) {
       throw new ForbiddenException('Share token required');
     }
@@ -100,5 +100,10 @@ export class CommentsService {
     if (link.expiresAt !== null && link.expiresAt.getTime() < Date.now()) {
       throw new ForbiddenException('Share token expired');
     }
+    if (requiresCommentPermission && link.permissions !== 'COMMENT') {
+      throw new ForbiddenException('Comment permission required');
+    }
+
+    return video;
   }
 }

@@ -3,6 +3,7 @@ import { WebSocketGateway, WebSocketServer } from '@nestjs/websockets';
 import { JwtService } from '@nestjs/jwt';
 import { Server, Socket } from 'socket.io';
 import { appConfig } from '../config/env.js';
+import { PrismaService } from '../prisma/prisma.service.js';
 import { ShareLinksService } from '../share-links/share-links.service.js';
 import { RedisService } from '../redis/redis.service.js';
 
@@ -24,6 +25,7 @@ export class FrameCutGateway {
   constructor(
     private readonly shareLinksService: ShareLinksService,
     private readonly jwtService: JwtService,
+    private readonly prisma: PrismaService,
     private readonly redis: RedisService,
   ) {}
 
@@ -52,12 +54,15 @@ export class FrameCutGateway {
         secret: this.config.jwtAccessSecret,
       });
       await client.join(`user:${payload.sub}`);
+      const projects = await this.prisma.project.findMany({ where: { ownerId: payload.sub }, select: { id: true } });
+      await Promise.all(projects.map(async (project) => client.join(`project:${project.id}`)));
       return;
     }
 
     if (shareToken !== undefined) {
       const link = await this.shareLinksService.getPublic(shareToken);
       await client.join(`video:${link.video.id}`);
+      await client.join(`project:${link.video.projectId}`);
       return;
     }
 
@@ -78,6 +83,10 @@ export class FrameCutGateway {
 
   emitCommentResolved(commentId: string, videoId: string): void {
     this.server.to(`video:${videoId}`).emit('comment:resolved', { commentId });
+  }
+
+  emitProjectUpdated(projectId: string): void {
+    this.server.to(`project:${projectId}`).emit('project:updated', { projectId });
   }
 
   private async handleEvent(message: string): Promise<void> {

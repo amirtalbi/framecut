@@ -21,7 +21,7 @@ export default defineNuxtPlugin(() => {
         throw error;
       }
 
-      const refreshed = await client<{ accessToken: string; refreshToken: string }>('/auth/refresh', {
+      const refreshed = await client<{ accessToken: string }>('/auth/refresh', {
         method: 'POST',
       });
       authStore.setAccessToken(refreshed.accessToken);

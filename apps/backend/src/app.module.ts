@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule } from '@nestjs/config';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AppController } from './app.controller.js';
 import { appConfig, envSchema } from './config/env.js';
 import { AuthModule } from './auth/auth.module.js';
@@ -24,6 +25,7 @@ import { VideosModule } from './videos/videos.module.js';
       load: [appConfig],
       validationSchema: envSchema,
     }),
+    ThrottlerModule.forRoot([{ ttl: 60000, limit: 60 }]),
     PrismaModule,
     RedisModule,
     StorageModule,
@@ -40,6 +42,10 @@ import { VideosModule } from './videos/videos.module.js';
     {
       provide: APP_GUARD,
       useClass: JwtAuthGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
     },
   ],
 })

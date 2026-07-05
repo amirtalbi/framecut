@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Headers, Param, Patch, Post, Req } from '@nestjs/common';
-import { IsInt, IsNotEmpty, IsString, Min } from 'class-validator';
+import { IsInt, IsNotEmpty, IsString, MaxLength, Min } from 'class-validator';
+import { Throttle } from '@nestjs/throttler';
 import { AuthService } from '../auth/auth.service.js';
 import { Public } from '../common/public.decorator.js';
 import { CommentsService } from './comments.service.js';
@@ -11,14 +12,17 @@ class CreateCommentDto {
 
   @IsString()
   @IsNotEmpty()
+  @MaxLength(2000)
   content!: string;
 
   @IsString()
   @IsNotEmpty()
+  @MaxLength(80)
   authorName!: string;
 }
 
 @Controller()
+@Throttle({ default: { limit: 30, ttl: 60000 } })
 export class CommentsController {
   constructor(
     private readonly commentsService: CommentsService,

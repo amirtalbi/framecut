@@ -8,14 +8,14 @@ datasource db {
 }
 
 model User {
-  id         String    @id @default(uuid())
-  email      String    @unique
-  password   String
-  isVerified Boolean   @default(false)
-  projects   Project[]
+  id            String         @id @default(uuid())
+  email         String         @unique
+  password      String
+  isVerified    Boolean        @default(false)
+  projects      Project[]
   refreshTokens RefreshToken[]
-  createdAt  DateTime  @default(now())
-  updatedAt  DateTime  @updatedAt
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
 }
 
 model Project {
@@ -34,6 +34,8 @@ model Video {
   id         String       @id @default(uuid())
   projectId  String
   project    Project      @relation(fields: [projectId], references: [id])
+  originalName String
+  threadId   String
   minioKey   String
   previewKey String?
   thumbKey   String?
@@ -46,6 +48,7 @@ model Video {
   updatedAt  DateTime     @updatedAt
 
   @@index([projectId, createdAt])
+  @@index([projectId, originalName, version])
 }
 
 enum VideoStatus {
@@ -59,6 +62,7 @@ model Comment {
   id         String   @id @default(uuid())
   videoId    String
   video      Video    @relation(fields: [videoId], references: [id])
+  threadId   String
   timecodeMs Int
   authorName String
   content    String
@@ -68,6 +72,7 @@ model Comment {
   updatedAt  DateTime @updatedAt
 
   @@index([videoId, timecodeMs])
+  @@index([threadId, createdAt])
 }
 
 model ShareLink {

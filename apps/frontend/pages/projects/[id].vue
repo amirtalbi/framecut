@@ -39,11 +39,13 @@
 const route = useRoute();
 const { t } = useI18n();
 const api = useApi();
+const authStore = useAuthStore();
 
 type Project = { id: string; name: string; videos: Array<{ id: string; status: string }> };
 
 const project = ref<Project | null>(null);
 const shareLinks = reactive<Record<string, string>>({});
+let socket: ReturnType<typeof useWebSocket> | null = null;
 
 async function reloadProject(): Promise<void> {
   project.value = await api<Project>(`/projects/${route.params.id as string}`, { method: 'GET' });
@@ -57,5 +59,20 @@ async function createShareLink(videoId: string): Promise<void> {
   shareLinks[videoId] = `${window.location.origin}/watch/${created.token}`;
 }
 
-onMounted(reloadProject);
+onMounted(async () => {
+  await reloadProject();
+
+  if (authStore.accessToken === null) {
+    return;
+  }
+
+  socket = useWebSocket(authStore.accessToken);
+  socket.on('project:updated', async () => {
+    await reloadProject();
+  });
+});
+
+onBeforeUnmount(() => {
+  socket?.disconnect();
+});
 </script>

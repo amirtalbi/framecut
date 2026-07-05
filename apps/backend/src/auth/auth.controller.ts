@@ -1,4 +1,5 @@
 import { Body, Controller, Headers, Post, Res, UnauthorizedException } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { Public } from '../common/public.decorator.js';
 import {
   ForgotPasswordDto,
@@ -47,6 +48,7 @@ function readCookie(cookieHeader: string | undefined, name: string): string | nu
 }
 
 @Controller('/auth')
+@Throttle({ default: { limit: 10, ttl: 60000 } })
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
@@ -64,10 +66,10 @@ export class AuthController {
 
   @Public()
   @Post('/login')
-  async login(@Res({ passthrough: true }) response: CookieResponse, @Body() dto: LoginDto): Promise<{ accessToken: string; refreshToken: string }> {
+  async login(@Res({ passthrough: true }) response: CookieResponse, @Body() dto: LoginDto): Promise<{ accessToken: string }> {
     const tokens = await this.authService.login(dto);
     response.setHeader('Set-Cookie', buildRefreshCookie(tokens.refreshToken));
-    return tokens;
+    return { accessToken: tokens.accessToken };
   }
 
   @Public()
@@ -75,7 +77,7 @@ export class AuthController {
   async refresh(
     @Headers('cookie') cookieHeader: string | undefined,
     @Res({ passthrough: true }) response: CookieResponse,
-  ): Promise<{ accessToken: string; refreshToken: string }> {
+  ): Promise<{ accessToken: string }> {
     const refreshToken = readCookie(cookieHeader, 'refreshToken');
     if (refreshToken === null) {
       throw new UnauthorizedException('Missing refresh token');
@@ -83,7 +85,7 @@ export class AuthController {
 
     const tokens = await this.authService.refresh({ refreshToken });
     response.setHeader('Set-Cookie', buildRefreshCookie(tokens.refreshToken));
-    return tokens;
+    return { accessToken: tokens.accessToken };
   }
 
   @Public()

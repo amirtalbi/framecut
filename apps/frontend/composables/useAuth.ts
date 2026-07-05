@@ -2,7 +2,6 @@ import { useAuthStore } from '~/stores/auth';
 
 type LoginResponse = {
   accessToken: string;
-  refreshToken: string;
 };
 
 export function useAuth() {
@@ -14,7 +13,7 @@ export function useAuth() {
       method: 'POST',
       body: { email, password },
     });
-    authStore.setSession(response, email);
+    authStore.setSession(response.accessToken, email);
   }
 
   async function signup(email: string, password: string): Promise<void> {
@@ -29,5 +28,16 @@ export function useAuth() {
     authStore.clearSession();
   }
 
-  return { login, signup, logout };
+  async function refreshSession(): Promise<boolean> {
+    try {
+      const response = await api<LoginResponse>('/auth/refresh', { method: 'POST' });
+      authStore.setAccessToken(response.accessToken);
+      return true;
+    } catch {
+      authStore.clearSession();
+      return false;
+    }
+  }
+
+  return { login, signup, logout, refreshSession };
 }

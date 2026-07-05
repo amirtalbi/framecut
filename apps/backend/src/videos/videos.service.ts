@@ -3,10 +3,18 @@ import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { TranscodeQueueService } from '../queue/queue.service.js';
 import { StorageService } from '../storage/storage.service.js';
+import { RedisService } from '../redis/redis.service.js';
 
 function extensionFromFilename(filename: string): string {
   const match = filename.match(/\.[a-zA-Z0-9]+$/u);
   return match === null ? '' : match[0].toLowerCase();
+}
+
+function logicalNameFromFilename(filename: string): string {
+  return filename
+    .trim()
+    .toLowerCase()
+    .replace(/\.[^.]+$/u, '');
 }
 
 @Injectable()
@@ -15,6 +23,7 @@ export class VideosService {
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
     private readonly queue: TranscodeQueueService,
+    private readonly redis: RedisService,
   ) {}
 
   async createUploadUrl(ownerId: string, projectId: string, filename: string) {
@@ -26,16 +35,36 @@ export class VideosService {
       throw new ForbiddenException('Not your project');
     }
 
+    const originalName = logicalNameFromFilename(filename);
+    const previousVideo = await this.prisma.video.findFirst({
+      where: { projectId, originalName },
+      orderBy: { version: 'desc' },
+    });
+    const version = previousVideo === null ? 1 : previousVideo.version + 1;
+    const threadId = previousVideo?.threadId ?? randomUUID();
+
     const video = await this.prisma.video.create({
       data: {
         projectId,
+        originalName,
+        threadId,
+        version,
         minioKey: `${randomUUID()}${extensionFromFilename(filename)}`,
         status: 'PENDING',
       },
     });
 
-    const uploadUrl = await this.storage.getUploadUrl(video.minioKey);
-    return { videoId: video.id, uploadUrl };
+    await this.redis.publish(
+      'framecut-events',
+      JSON.stringify({
+        type: 'project:updated',
+        room: `project:${projectId}`,
+        payload: { projectId },
+      }),
+    );
+
+    const uploadForm = await this.storage.getUploadForm(video.minioKey);
+    return { videoId: video.id, ...uploadForm, version };
   }
 
   async confirmUpload(ownerId: string, videoId: string) {
@@ -49,10 +78,20 @@ export class VideosService {
     if (video.project.ownerId !== ownerId) {
       throw new ForbiddenException('Not your video');
     }
+    if (video.status !== 'PENDING') {
+      return { ok: true };
+    }
 
-    const exists = await this.storage.objectExists(video.minioKey);
-    if (!exists) {
+    const storedObject = await this.storage.statObject(video.minioKey).catch(() => null);
+    if (storedObject === null) {
       throw new BadRequestException('Uploaded file not found in storage');
+    }
+    const contentType = String(storedObject.metaData['content-type'] ?? storedObject.metaData['Content-Type'] ?? '');
+    if (!contentType.startsWith('video/')) {
+      throw new BadRequestException('Invalid uploaded file type');
+    }
+    if (storedObject.size <= 0) {
+      throw new BadRequestException('Invalid uploaded file size');
     }
 
     await this.prisma.video.update({
@@ -61,6 +100,15 @@ export class VideosService {
     });
 
     await this.queue.enqueueTranscode(video.id);
+
+    await this.redis.publish(
+      'framecut-events',
+      JSON.stringify({
+        type: 'project:updated',
+        room: `project:${video.projectId}`,
+        payload: { projectId: video.projectId },
+      }),
+    );
 
     return { ok: true };
   }
@@ -77,7 +125,10 @@ export class VideosService {
       throw new ForbiddenException('Not your video');
     }
 
-    return video;
+    return {
+      ...video,
+      commentCount: video.comments.length,
+    };
   }
 
   async delete(ownerId: string, videoId: string) {
@@ -96,6 +147,14 @@ export class VideosService {
     ]);
 
     await this.storage.deleteObject(video.minioKey);
+    await this.redis.publish(
+      'framecut-events',
+      JSON.stringify({
+        type: 'project:updated',
+        room: `project:${video.projectId}`,
+        payload: { projectId: video.projectId },
+      }),
+    );
     return { ok: true };
   }
 }

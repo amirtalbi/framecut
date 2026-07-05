@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { StorageService } from '../storage/storage.service.js';
@@ -19,12 +19,20 @@ export class ShareLinksService {
       throw new ForbiddenException('Not your video');
     }
 
+    const expiresAtDate = expiresAt === undefined ? null : new Date(expiresAt);
+    if (expiresAtDate !== null && Number.isNaN(expiresAtDate.getTime())) {
+      throw new BadRequestException('Invalid expiration date');
+    }
+    if (expiresAtDate !== null && expiresAtDate.getTime() <= Date.now()) {
+      throw new BadRequestException('Expiration date must be in the future');
+    }
+
     return this.prisma.shareLink.create({
       data: {
         videoId,
         token: randomBytes(24).toString('hex'),
         permissions,
-        expiresAt: expiresAt === undefined ? null : new Date(expiresAt),
+        expiresAt: expiresAtDate,
       },
     });
   }

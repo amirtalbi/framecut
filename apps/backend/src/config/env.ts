@@ -1,6 +1,7 @@
 import Joi from 'joi';
 
 export interface AppConfig {
+  nodeEnv: string;
   frontendUrl: string;
   jwtAccessExpires: string;
   jwtAccessSecret: string;
@@ -21,6 +22,7 @@ export interface AppConfig {
 }
 
 export const envSchema = Joi.object({
+  NODE_ENV: Joi.string().valid('development', 'production', 'test').default('development'),
   FRONTEND_URL: Joi.string().uri().required(),
   JWT_ACCESS_SECRET: Joi.string().min(32).required(),
   JWT_REFRESH_SECRET: Joi.string().min(32).required(),
@@ -42,7 +44,14 @@ export const envSchema = Joi.object({
 });
 
 export function appConfig(): AppConfig {
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  const minioUseSsl = (process.env.MINIO_USE_SSL ?? 'false') === 'true';
+  if (nodeEnv === 'production' && !minioUseSsl) {
+    throw new Error('MINIO_USE_SSL must be true in production');
+  }
+
   return {
+    nodeEnv,
     frontendUrl: process.env.FRONTEND_URL ?? 'http://localhost:3000',
     jwtAccessExpires: process.env.JWT_ACCESS_EXPIRES ?? '15m',
     jwtAccessSecret: process.env.JWT_ACCESS_SECRET ?? '',
@@ -53,7 +62,7 @@ export function appConfig(): AppConfig {
     minioPort: Number(process.env.MINIO_PORT ?? '9000'),
     minioSecretKey: process.env.MINIO_SECRET_KEY ?? '',
     minioAccessKey: process.env.MINIO_ACCESS_KEY ?? '',
-    minioUseSsl: (process.env.MINIO_USE_SSL ?? 'false') === 'true',
+    minioUseSsl,
     redisUrl: process.env.REDIS_URL ?? 'redis://localhost:6379',
     smtpHost: process.env.SMTP_HOST ?? '',
     smtpPass: process.env.SMTP_PASS ?? '',

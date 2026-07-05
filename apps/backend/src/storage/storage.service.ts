@@ -1,11 +1,19 @@
-import { Injectable } from '@nestjs/common';
-import { Client } from 'minio';
+import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Client, PostPolicy } from 'minio';
 import { appConfig } from '../config/env.js';
 
+export interface UploadForm {
+  uploadUrl: string;
+  fields: Record<string, string>;
+}
+
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024;
+
 @Injectable()
-export class StorageService {
+export class StorageService implements OnModuleInit {
   private readonly client: Client;
   private readonly bucket: string;
+  private bucketReady = false;
 
   constructor() {
     const config = appConfig();
@@ -19,16 +27,39 @@ export class StorageService {
     this.bucket = config.minioBucket;
   }
 
+  async onModuleInit(): Promise<void> {
+    await this.ensureBucket();
+  }
+
   async ensureBucket(): Promise<void> {
+    if (this.bucketReady) {
+      return;
+    }
+
     const exists = await this.client.bucketExists(this.bucket);
     if (!exists) {
       await this.client.makeBucket(this.bucket, 'eu-west-1');
     }
+
+    this.bucketReady = true;
   }
 
-  async getUploadUrl(objectKey: string, expirySeconds = 900): Promise<string> {
+  async getUploadForm(objectKey: string, contentTypePrefix = 'video/', expirySeconds = 900): Promise<UploadForm> {
     await this.ensureBucket();
-    return this.client.presignedPutObject(this.bucket, objectKey, expirySeconds);
+    const policy: PostPolicy = this.client.newPostPolicy();
+    policy.setBucket(this.bucket);
+    policy.setKey(objectKey);
+    policy.setExpires(new Date(Date.now() + expirySeconds * 1000));
+    policy.setContentLengthRange(1, MAX_UPLOAD_BYTES);
+    policy.setContentTypeStartsWith(contentTypePrefix);
+
+    const result = await this.client.presignedPostPolicy(policy);
+    return {
+      uploadUrl: result.postURL,
+      fields: Object.fromEntries(
+        Object.entries(result.formData).map(([key, value]) => [key, String(value)]),
+      ),
+    };
   }
 
   async getDownloadUrl(objectKey: string, expirySeconds = 900): Promise<string> {
@@ -47,6 +78,11 @@ export class StorageService {
     } catch {
       return false;
     }
+  }
+
+  async statObject(objectKey: string) {
+    await this.ensureBucket();
+    return this.client.statObject(this.bucket, objectKey);
   }
 
   async uploadFile(objectKey: string, filePath: string, contentType?: string): Promise<void> {

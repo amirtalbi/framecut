@@ -1,6 +1,4 @@
-import { useAuthStore } from '~/stores/auth';
-
-export default defineNuxtPlugin(() => {
-  const authStore = useAuthStore();
-  authStore.bootstrapFromStorage();
+export default defineNuxtPlugin(async () => {
+  const auth = useAuth();
+  await auth.refreshSession();
 });
