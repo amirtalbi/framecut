@@ -46,27 +46,56 @@ export class FrameCutGateway implements OnModuleInit, OnModuleDestroy {
   }
 
   async handleConnection(client: Socket): Promise<void> {
-    const jwtToken = client.handshake.auth.token as string | undefined;
-    const shareToken = client.handshake.auth.shareToken as string | undefined;
-
-    if (jwtToken !== undefined) {
-      const payload = await this.jwtService.verifyAsync<JwtPayload>(jwtToken, {
-        secret: this.config.jwtAccessSecret,
-      });
-      await client.join(`user:${payload.sub}`);
-      const projects = await this.prisma.project.findMany({ where: { ownerId: payload.sub }, select: { id: true } });
-      await Promise.all(projects.map(async (project: { id: string }) => client.join(`project:${project.id}`)));
+    const ip = this.extractIp(client);
+    const withinLimit = await this.checkConnectionRateLimit(ip);
+    if (!withinLimit) {
+      client.disconnect();
       return;
     }
 
-    if (shareToken !== undefined) {
-      const link = await this.shareLinksService.getPublic(shareToken);
-      await client.join(`video:${link.video.id}`);
-      await client.join(`project:${link.video.projectId}`);
-      return;
-    }
+    try {
+      const jwtToken = client.handshake.auth.token as string | undefined;
+      const shareToken = client.handshake.auth.shareToken as string | undefined;
 
-    client.disconnect();
+      if (jwtToken !== undefined) {
+        const payload = await this.jwtService.verifyAsync<JwtPayload>(jwtToken, {
+          secret: this.config.jwtAccessSecret,
+        });
+        await client.join(`user:${payload.sub}`);
+        const projects = await this.prisma.project.findMany({
+          where: { ownerId: payload.sub },
+          select: { id: true },
+        });
+        await Promise.all(projects.map(async (project: { id: string }) => client.join(`project:${project.id}`)));
+        return;
+      }
+
+      if (shareToken !== undefined) {
+        const link = await this.shareLinksService.getPublic(shareToken);
+        await client.join(`video:${link.video.id}`);
+        await client.join(`project:${link.video.projectId}`);
+        return;
+      }
+
+      client.disconnect();
+    } catch {
+      client.disconnect();
+    }
+  }
+
+  private extractIp(client: Socket): string {
+    const forwarded = client.handshake.headers['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.length > 0) {
+      return forwarded.split(',')[0]?.trim() ?? client.handshake.address;
+    }
+    return client.handshake.address;
+  }
+
+  private async checkConnectionRateLimit(ip: string): Promise<boolean> {
+    const maxConnectionsPerWindow = 60;
+    const windowSeconds = 60;
+    const count = await this.redis.incrWithExpiry(`ws-conn-rate:${ip}`, windowSeconds);
+    return count <= maxConnectionsPerWindow;
   }
 
   emitVideoReady(videoId: string): void {
