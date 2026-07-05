@@ -3,12 +3,19 @@ import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
+import { raw } from 'express';
 import { AppModule } from './app.module.js';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter.js';
+
+const MAX_CHUNK_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule, { cors: false });
   app.use(helmet());
+  app.use(
+    '/videos/:id/chunks/:index',
+    raw({ type: '*/*', limit: MAX_CHUNK_UPLOAD_BYTES }),
+  );
   const frontendUrl = process.env['FRONTEND_URL'];
   app.enableCors({
     origin: frontendUrl === undefined ? false : frontendUrl,
