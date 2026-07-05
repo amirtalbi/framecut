@@ -19,6 +19,7 @@ export interface AppConfig {
   smtpPort: number;
   smtpUser: string;
   smtpFrom: string;
+  retentionDays: number;
 }
 
 export const envSchema = Joi.object({
@@ -41,6 +42,7 @@ export const envSchema = Joi.object({
   SMTP_USER: Joi.string().allow('').default(''),
   SMTP_PASS: Joi.string().allow('').default(''),
   SMTP_FROM: Joi.string().allow('').default('noreply@localhost'),
+  RETENTION_DAYS: Joi.number().integer().min(1).default(30),
 });
 
 export function appConfig(): AppConfig {
@@ -69,5 +71,6 @@ export function appConfig(): AppConfig {
     smtpPort: Number(process.env.SMTP_PORT ?? '587'),
     smtpUser: process.env.SMTP_USER ?? '',
     smtpFrom: process.env.SMTP_FROM ?? 'noreply@localhost',
+    retentionDays: Number(process.env.RETENTION_DAYS ?? '30'),
   };
 }

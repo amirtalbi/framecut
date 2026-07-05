@@ -18,7 +18,7 @@ interface JwtPayload {
   cors: { origin: appConfig().frontendUrl, credentials: true },
   namespace: '/framecut',
 })
-export class FrameCutGateway {
+export class FrameCutGateway implements OnModuleInit, OnModuleDestroy {
   private readonly config = appConfig();
   private subscriber: ReturnType<RedisService['createDuplicate']> | null = null;
 
@@ -55,7 +55,7 @@ export class FrameCutGateway {
       });
       await client.join(`user:${payload.sub}`);
       const projects = await this.prisma.project.findMany({ where: { ownerId: payload.sub }, select: { id: true } });
-      await Promise.all(projects.map(async (project) => client.join(`project:${project.id}`)));
+      await Promise.all(projects.map(async (project: { id: string }) => client.join(`project:${project.id}`)));
       return;
     }
 
